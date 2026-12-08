@@ -8,3 +8,5 @@ VERSION_CODENAME=cocoa
 HOME_URL="https://github.com/clove-fur/PuppyLinux"
 BUG_REPORT_URL="https://github.com/clove-fur/PuppyLinux/issues"
 LOGO=puppyarch-logo
+IMAGE_ID=puppyarch
+IMAGE_VERSION=1.0
