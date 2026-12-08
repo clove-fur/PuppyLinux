@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PuppyArch-materiaal
+Comment=Kies en bekijk een Cocoa-materiaal
+Exec=/usr/local/bin/puppyarch-installer --appearance
+Icon=puppyarch-logo
+Terminal=false
+Categories=Settings;DesktopSettings;

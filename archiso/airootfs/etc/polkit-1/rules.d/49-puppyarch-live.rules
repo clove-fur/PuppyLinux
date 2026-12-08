@@ -1,0 +1,6 @@
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.puppyarch.install" &&
+        subject.local && subject.active && subject.user === "puppy") {
+        return polkit.Result.YES;
+    }
+});

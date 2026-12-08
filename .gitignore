@@ -1,0 +1,9 @@
+/work/
+/out/
+*.iso
+*.iso.sha256
+*.sfs
+*.squashfs
+*.qcow2
+__pycache__/
+*.pyc

@@ -1,0 +1,49 @@
+name: Build PuppyArch ISO
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - archiso/**
+      - build.sh
+      - verify-build.sh
+      - tests/**
+      - .github/workflows/iso.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: puppyarch-iso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate source and build on Arch Linux
+        run: |
+          set -Eeuo pipefail
+          docker run --rm --privileged --volume "$PWD:/source" --workdir /source archlinux:base \
+            /usr/bin/bash -c '
+              set -Eeuo pipefail
+              trap '"'"'printf "Build failed at line %s\n" "$LINENO" >&2'"'"' ERR
+              pacman -Syu --noconfirm archiso libisoburn squashfs-tools dosfstools mtools shellcheck desktop-file-utils python-pyqt6
+              shellcheck build.sh verify-build.sh archiso/profiledef.sh
+              desktop-file-validate archiso/airootfs/usr/share/applications/*.desktop
+              QT_QPA_PLATFORM=offscreen python -B -m unittest discover -s tests -v
+              ./build.sh
+            '
+      - name: Upload verified ISO and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: puppyarch-1.0-x86_64
+          path: |
+            out/puppyarch-1.0-x86_64.iso
+            out/puppyarch-1.0-x86_64.iso.sha256
+          if-no-files-found: error
+          compression-level: 0

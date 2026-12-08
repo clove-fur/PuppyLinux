@@ -1,0 +1,279 @@
+#!/usr/bin/python -I
+"""Privileged backend for the offline UI and online Arch package installation."""
+from contextlib import contextmanager
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import pwd
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from installer_common import (CONFIG, DESKTOPS, LIB, LOGO, available_disks,
+                              capture, disk_sequence, live_ancestors, package_plan,
+                              validate_request)
+
+LOG = Path("/run/puppyarch-install.log")
+ENV = {"PATH": "/usr/sbin:/usr/bin", "LANG": "C.UTF-8", "HOME": "/root",
+       "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"}
+PACKAGE_CONFIG = CONFIG / "target-pacman.conf"
+
+
+def stage(message):
+    logging.info(message)
+
+
+def execute(*args, input_text=None, output=None):
+    logging.info("$ %s", " ".join(map(str, args)))
+    with subprocess.Popen(args, text=True, errors="replace", env=ENV,
+                          stdin=subprocess.DEVNULL if input_text is None else subprocess.PIPE,
+                          stdout=output or subprocess.PIPE,
+                          stderr=subprocess.STDOUT if output is None else subprocess.PIPE) as process:
+        if input_text is not None:
+            try:
+                process.stdin.write(input_text)
+                process.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                process.stdin.close()
+        for line in process.stdout if output is None else process.stderr:
+            logging.info("%s", line.rstrip())
+        status = process.wait()
+        if status:
+            raise subprocess.CalledProcessError(status, args)
+
+
+def chroot(target, *args, input_text=None):
+    execute("arch-chroot", str(target), *args, input_text=input_text)
+
+
+def put(target, location, content, mode=0o644):
+    path = target / location
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Replacing the directory entry prevents writes through package-owned symlinks.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as file:
+        temporary = Path(file.name)
+        try:
+            file.write(content)
+            file.flush()
+            os.fchmod(file.fileno(), mode)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def copy(target, source, location, mode=0o644):
+    dest = target / location
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    dest.chmod(mode)
+
+
+def ensure_available(request):
+    for disk in available_disks():
+        if disk["name"] == request["disk"] and disk["diskseq"] == request["diskseq"]:
+            return
+    raise ValueError("De schijf is gewijzigd, gekoppeld, bezet of vormt het live-medium.")
+
+
+def firmware():
+    path = Path("/sys/firmware/efi")
+    if not path.exists():
+        return "bios"
+    if (path / "fw_platform_size").read_text().strip() != "64":
+        raise ValueError("Start deze installer in 64-bit UEFI-modus of BIOS-modus.")
+    return "uefi"
+
+
+def partition_name(disk, number):
+    separator = "p" if disk[-1].isdigit() else ""
+    return f"{disk}{separator}{number}"
+
+
+def partition(disk, expected_seq):
+    execute("wipefs", "--all", "--force", disk)
+    if disk_sequence(disk) != expected_seq:
+        raise ValueError("De schijf is tijdens het wissen verwisseld.")
+    execute("sgdisk", "--clear",
+            "--new=1:2048:+2M", "--typecode=1:ef02", "--change-name=1:PuppyArch BIOS",
+            "--new=2:0:+768M", "--typecode=2:ef00", "--change-name=2:PuppyArch EFI",
+            "--new=3:0:0", "--typecode=3:8304", "--change-name=3:PuppyArch root", disk)
+    execute("partprobe", disk)
+    efi, root = partition_name(disk, 2), partition_name(disk, 3)
+    for _ in range(20):
+        execute("udevadm", "settle", "--timeout=15")
+        if all(Path(path).is_block_device() for path in (efi, root)):
+            for child in (efi, root):
+                if capture(["lsblk", "-ndo", "PKNAME", child]) != Path(disk).name:
+                    raise ValueError("De nieuwe partitie hoort bij een andere schijf.")
+            if disk_sequence(disk) != expected_seq:
+                raise ValueError("De schijf is tijdens het partitioneren verwisseld.")
+            return efi, root
+        time.sleep(0.25)
+    raise RuntimeError("De kernel heeft de nieuwe partities niet beschikbaar gemaakt.")
+
+
+@contextmanager
+def installation_mounts(efi, root, target):
+    execute("mount", "--", root, str(target))
+    try:
+        boot = target / "boot/efi"
+        boot.mkdir(parents=True)
+        execute("mount", "--", efi, str(boot))
+        yield
+    finally:
+        execute("umount", "--recursive", "--", str(target))
+
+
+def prepare_desktop(target, key):
+    if key == "plasma":
+        put(target, "etc/skel/.config/baloofilerc", "[Basic Settings]\nIndexing-Enabled=false\n")
+        chroot(target, "systemctl", "--global", "mask", "kde-baloo.service")
+    if key == "gnome":
+        chroot(target, "systemctl", "--global", "mask",
+               "localsearch-3.service", "localsearch-control-3.service",
+               "localsearch-writeback-3.service", "tracker-miner-fs-3.service",
+               "tracker-extract-3.service", "tracker-writeback-3.service")
+        put(target, "etc/xdg/autostart/gnome-software-service.desktop",
+            "[Desktop Entry]\nType=Application\nName=GNOME Software\nHidden=true\n")
+    if key == "hyprland":
+        put(target, "etc/greetd/config.toml",
+            '[terminal]\nvt = 1\n\n[default_session]\n'
+            'command = "tuigreet --time --cmd start-hyprland"\nuser = "greeter"\n')
+        copy(target, LIB / "desktops/hyprland.lua", "etc/skel/.config/hypr/hyprland.lua")
+
+
+def configure(target, request, mode):
+    with (target / "etc/fstab").open("w") as file:
+        execute("genfstab", "-U", str(target), output=file)
+    fstab = (target / "etc/fstab").read_text()
+    if not any(row.split()[1:2] == ["/"] for row in fstab.splitlines()):
+        raise RuntimeError("De systeempartitie ontbreekt in fstab.")
+    for name in ("os-release", "lsb-release", "systemd/zram-generator.conf",
+                 "sysctl.d/90-puppyarch-memory.conf"):
+        put(target, "etc/" + name, Path("/etc", name).read_text())
+    put(target, "etc/pacman.conf", PACKAGE_CONFIG.read_text())
+    put(target, "etc/hostname", request["hostname"] + "\n")
+    put(target, "etc/locale.gen", "en_US.UTF-8 UTF-8\nnl_NL.UTF-8 UTF-8\n")
+    put(target, "etc/locale.conf", "LANG=nl_NL.UTF-8\n")
+    put(target, "etc/vconsole.conf", "KEYMAP=us\n")
+    put(target, "etc/sudoers.d/10-puppyarch-admin", "%wheel ALL=(ALL:ALL) ALL\n", 0o440)
+    put(target, "etc/puppyarch/style.json", json.dumps({"style": request["style"]}) + "\n")
+    put(target, "etc/default/grub", 'GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\n'
+        'GRUB_DISTRIBUTOR="PuppyArch"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet zswap.enabled=0"\n')
+    (target / "etc/localtime").symlink_to("/usr/share/zoneinfo/Europe/Amsterdam")
+    copy(target, LOGO, "usr/share/pixmaps/puppyarch-logo.png")
+    copy(target, LIB / "installer_common.py", "usr/local/lib/puppyarch/installer_common.py")
+    copy(target, Path("/usr/local/bin/puppyarch-installer"), "usr/local/bin/puppyarch-installer", 0o755)
+    copy(target, Path("/usr/share/applications/puppyarch-appearance.desktop"),
+         "usr/share/applications/puppyarch-appearance.desktop")
+    prepare_desktop(target, request["desktop"])
+    user = request["username"]
+    chroot(target, "locale-gen")
+    chroot(target, "useradd", "-m", "-N", "-g", "users", "-G", "wheel", "-s", "/bin/bash", user)
+    chroot(target, "chpasswd", input_text=f'{user}:{request.pop("password")}\n')
+    chroot(target, "passwd", "-l", "root")
+    chroot(target, "visudo", "-c")
+    services = ["NetworkManager.service", "systemd-timesyncd.service", DESKTOPS[request["desktop"]].service]
+    chroot(target, "systemctl", "enable", *services)
+    chroot(target, "systemctl", "set-default", "graphical.target")
+    chroot(target, "mkinitcpio", "-P")
+    if disk_sequence(request["disk"]) != request["diskseq"]:
+        raise ValueError("Doelschijf gewijzigd voor installatie van GRUB.")
+    if mode == "uefi":
+        chroot(target, "grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+               "--removable", "--no-nvram", "--recheck")
+        if not (target / "boot/efi/EFI/BOOT/BOOTX64.EFI").is_file():
+            raise RuntimeError("De UEFI-opstartlader ontbreekt op de doel-ESP.")
+    else:
+        chroot(target, "grub-install", "--target=i386-pc", "--recheck", request["disk"])
+    chroot(target, "grub-mkconfig", "-o", "/boot/grub/grub.cfg")
+    chroot(target, "grub-script-check", "/boot/grub/grub.cfg")
+    shutil.copyfile(LOG, target / "var/log/puppyarch-install.log")
+    (target / "var/log/puppyarch-install.log").chmod(0o600)
+    execute("sync", "-f", str(target))
+
+
+def install(request, work):
+    mode = firmware()
+    ensure_available(request)
+    stage("Arch-pakketten controleren. De schijf wordt nog niet gewijzigd.")
+    packages = package_plan(request["desktop"])
+    db = work / "sync-db"
+    db.mkdir()
+    execute("pacman-key", "--init")
+    execute("pacman-key", "--populate", "archlinux")
+    execute("pacman", "--config", str(PACKAGE_CONFIG), "--dbpath", str(db),
+            "--noconfirm", "-Sy")
+    execute("pacman", "--config", str(PACKAGE_CONFIG), "--dbpath", str(db),
+            "--noconfirm", "-Sp", "--print-format", "%n %v", *packages)
+    ensure_available(request)
+    stage("Doelschijf wordt gewist en gepartitioneerd.")
+    efi, root = partition(request["disk"], request["diskseq"])
+    execute("mkfs.fat", "-F", "32", "-n", "PUPPYEfi", efi)
+    execute("mkfs.ext4", "-F", "-L", "PuppyArch", root)
+    target = work / "target"
+    target.mkdir()
+    with installation_mounts(efi, root, target):
+        stage("Arch Linux en de gekozen desktop installeren.")
+        execute("pacstrap", "-C", str(PACKAGE_CONFIG), "-K", "-M", str(target), *packages)
+        stage("PuppyArch, gebruiker en opstartlader configureren.")
+        configure(target, request, mode)
+
+
+def main():
+    if os.geteuid() != 0 or os.environ.get("PKEXEC_UID") != str(pwd.getpwnam("puppy").pw_uid):
+        raise PermissionError("Start de installer vanuit de lokale PuppyArch-live-sessie.")
+    os.environ.update(ENV)
+    os.umask(0o077)
+    if "archisobasedir=puppy" not in Path("/proc/cmdline").read_text().split():
+        raise PermissionError("De backend draait uitsluitend vanaf het PuppyArch-live-medium.")
+    live_ancestors()
+    with Path("/run/puppyarch-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        logging.basicConfig(level=logging.INFO, format="%(message)s",
+                            handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(LOG, mode="w")])
+        payload = sys.stdin.buffer.readline(8192)
+        if len(payload) >= 8192 or not payload.endswith(b"\n"):
+            raise ValueError("De aanvraag is leeg, te groot of afgebroken.")
+        request = validate_request(json.loads(payload))
+        del payload
+        work = Path(tempfile.mkdtemp(prefix="puppyarch-", dir="/run"))
+        os.umask(0o022)
+        try:
+            install(request, work)
+        finally:
+            target = work / "target"
+            sync_db = work / "sync-db"
+            if sync_db.is_dir():
+                shutil.rmtree(sync_db)
+            if target.is_mount():
+                logging.error("De doelschijf is nog aangekoppeld op %s.", target)
+            else:
+                if target.is_dir():
+                    target.rmdir()
+                work.rmdir()
+    stage("Installatie voltooid. Start opnieuw op en verwijder het live-medium.")
+
+
+def interrupted(_signum, _frame):
+    raise InterruptedError("De installatie is onderbroken.")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main()
+    except json.JSONDecodeError:
+        print("FOUT: de aanvraag bevat ongeldige JSON.", flush=True)
+        sys.exit(1)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        print(f"FOUT: {error}", flush=True)
+        sys.exit(1)

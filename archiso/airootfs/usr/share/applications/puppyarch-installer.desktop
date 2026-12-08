@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PuppyArch installeren
+Comment=Installeer PuppyArch Linux op een schijf
+Exec=/usr/local/bin/puppyarch-installer
+Icon=puppyarch-logo
+Terminal=false
+Categories=System;

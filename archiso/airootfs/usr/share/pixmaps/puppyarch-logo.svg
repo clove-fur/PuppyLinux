@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>PuppyArch Cocoa puppy</title>
+  <defs>
+    <linearGradient id="fur" x2=".8" y2="1">
+      <stop stop-color="#FAF3E8"/>
+      <stop offset=".18" stop-color="#EAD0A8"/>
+      <stop offset=".62" stop-color="#C87D32"/>
+      <stop offset="1" stop-color="#9E5226"/>
+    </linearGradient>
+  </defs>
+  <g stroke="#24160E" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M325 389c51 32 118 16 145-38 15-30 6-67-18-85-7 44-35 62-77 57l-46-5z" fill="#C87D32"/>
+    <path d="M437 290c7-8 12-17 15-24 17 12 27 33 26 52-15 5-33 2-48-9z" fill="#EAD0A8"/>
+    <path d="M249 47c-6 28-62 91-91 132-27 39-48 103-60 153-9 38-21 62-38 92 44 14 104 3 143-24 27-19 41-42 51-65 12 31 25 48 52 66 40 27 92 31 131 15-32-37-37-84-50-128-15-53-37-101-75-146-21-26-47-58-63-95z" fill="url(#fur)"/>
+    <path d="M157 175c-52-16-100 36-112 90-7 33 3 62 25 62 34 2 59-42 76-75" fill="#77401F"/>
+    <path d="M348 172c54-21 105 27 121 76 10 32 6 65-19 70-35 7-63-29-85-69" fill="#77401F"/>
+  </g>
+  <path d="M199 246c18-12 34-13 57-3 21-10 42-9 60 3 22 17 21 55 0 75-16 13-38 11-60 2-24 10-48 11-62-4-18-20-19-55 5-73z" fill="#EAD0A8"/>
+  <g fill="#24160E">
+    <ellipse cx="198" cy="229" rx="13" ry="17"/>
+    <ellipse cx="314" cy="229" rx="13" ry="17"/>
+    <path d="M238 261c0-11 38-11 38 0 0 8-11 16-19 16s-19-8-19-16z"/>
+  </g>
+  <g stroke="#24160E" stroke-width="8" stroke-linecap="round" fill="none">
+    <path d="M257 274v10c-2 15-20 19-30 4m30-4c3 15 21 19 30 4"/>
+    <path d="M217 286h.1m79 0h.1"/>
+  </g>
+  <g fill="#FAF3E8">
+    <circle cx="201" cy="223" r="4"/>
+    <circle cx="317" cy="223" r="4"/>
+  </g>
+</svg>

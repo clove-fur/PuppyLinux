@@ -1,0 +1,346 @@
+#!/usr/bin/python -I
+"""Cocoa's Qt interface. Disk operations run in a separate polkit helper."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/puppyarch"))
+from installer_common import (CONFIG, DESKTOPS, LIB, LOGO, STYLES,
+                              available_disks, validate_request)
+from PyQt6.QtCore import QProcess, QSettings, Qt
+from PyQt6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPen, QPixmap
+from PyQt6.QtWidgets import (QApplication, QComboBox, QFormLayout, QHBoxLayout, QLabel,
+                             QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+                             QVBoxLayout, QWidget)
+
+THEME = """
+QWidget { color: #FAF3E8; background: #24160E; font-size: 15px; }
+QLabel[heading="true"] { color: #EAD0A8; font-size: 27px; font-weight: 700; }
+QLabel[muted="true"] { color: #EAD0A8; }
+QComboBox, QLineEdit, QPlainTextEdit {
+    background: #382012; padding: 8px; border: 1px solid #AD7751; border-radius: 6px;
+}
+QComboBox QAbstractItemView { background: #382012; selection-background-color: #744019; }
+QPushButton { background: #C87D32; color: #24160E; border-radius: 7px; padding: 9px 14px; font-weight: bold; }
+QPushButton:focus, QComboBox:focus, QLineEdit:focus { border: 2px solid #EAD0A8; }
+QPushButton:disabled { background: #573A28; color: #D0B49A; }
+"""
+
+
+def error_message(error):
+    if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+        return error.stderr.strip()
+    return str(error)
+
+
+def material_default(settings):
+    try:
+        fallback = json.loads((CONFIG / "style.json").read_text())["style"]
+        if fallback not in STYLES:
+            raise ValueError(f"Ongeldige materiaalstijl {fallback!r}")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        print(f"Materiaalinstelling: {error}", file=sys.stderr)
+        fallback = "matte"
+    selected = settings.value("material", fallback, type=str)
+    return selected if selected in STYLES else fallback
+
+
+class MaterialPreview(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(124)
+        self.style_key = "matte"
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        background = QLinearGradient(0, 0, self.width(), self.height())
+        background.setColorAt(0, QColor("#5B301A"))
+        background.setColorAt(0.52, QColor("#C87D32"))
+        background.setColorAt(1, QColor("#EAD0A8"))
+        painter.fillRect(self.rect(), background)
+        name, explanation, opacity = STYLES[self.style_key]
+        shape = self.rect().adjusted(13, 11, -13, -11)
+        color = QColor("#24160E")
+        color.setAlphaF(opacity)
+        painter.setBrush(color)
+        painter.setPen(QPen(QColor("#EAD0A8"), 2 if self.style_key == "liquid" else 1))
+        radius = 23 if self.style_key == "liquid" else 10
+        painter.drawRoundedRect(shape, radius, radius)
+        if self.style_key == "frosty":
+            painter.setPen(QColor(250, 243, 232, 32))
+            for x in range(shape.left() + 10, shape.right() - 8, 5):
+                for y in range(shape.top() + 8, shape.bottom() - 7, 7):
+                    painter.drawPoint(x + y % 3, y + x % 4)
+        if self.style_key == "liquid":
+            painter.setPen(QPen(QColor(250, 243, 232, 170), 2))
+            painter.drawArc(shape.adjusted(7, 5, -7, -5), 27 * 16, 125 * 16)
+        title = shape.adjusted(12, 12, -12, -40)
+        sub = shape.adjusted(12, 46, -12, -9)
+        painter.setPen(QColor("#FAF3E8"))
+        painter.setFont(QFont("Noto Sans", 16, QFont.Weight.Bold))
+        painter.drawText(title, int(Qt.AlignmentFlag.AlignCenter), name)
+        painter.setFont(QFont("Noto Sans", 10))
+        painter.drawText(sub, int(Qt.AlignmentFlag.AlignCenter), explanation)
+        painter.end()
+
+
+class Installer(QWidget):
+    def __init__(self, appearance_only):
+        super().__init__()
+        self.appearance_only = appearance_only
+        self.settings = QSettings("PuppyArch", "Cocoa")
+        self.process = None
+        self.setWindowTitle("PuppyArch-materiaal" if appearance_only else "PuppyArch installeren")
+        self.setWindowIcon(QIcon(str(LOGO)))
+        self.resize(760, 420 if appearance_only else 770)
+        page = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        page.addWidget(scroll)
+        panel = QWidget()
+        scroll.setWidget(panel)
+        body = QVBoxLayout(panel)
+        body.setSpacing(11)
+        header = QHBoxLayout()
+        mascot = QLabel()
+        mascot.setPixmap(QPixmap(str(LOGO)).scaled(84, 84, Qt.AspectRatioMode.KeepAspectRatio,
+                                                  Qt.TransformationMode.SmoothTransformation))
+        header.addWidget(mascot)
+        title = QLabel("Cocoa-materiaal" if appearance_only else "PuppyArch Linux 1.0")
+        title.setProperty("heading", True)
+        header.addWidget(title, 1)
+        body.addLayout(header)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        body.addLayout(form)
+        self.styles = QComboBox()
+        for key, (name, _, _) in STYLES.items():
+            self.styles.addItem(name, key)
+        self.styles.setCurrentIndex(self.styles.findData(material_default(self.settings)))
+        self.preview = MaterialPreview()
+        self.status = QLabel()
+        self.status.setProperty("muted", True)
+        self.status.setWordWrap(True)
+        if not appearance_only:
+            self.install_fields(form)
+        form.addRow("&Materiaal", self.styles)
+        body.addWidget(self.preview)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        if appearance_only:
+            button = QPushButton("Toepassen")
+            button.clicked.connect(self.apply_style)
+            actions.addWidget(button)
+        else:
+            self.refresh = QPushButton("Schijven vernieuwen")
+            self.refresh.clicked.connect(self.reload_disks)
+            self.start = QPushButton("Installeren")
+            self.start.clicked.connect(self.start_install)
+            actions.addWidget(self.refresh)
+            actions.addWidget(self.start)
+        body.addLayout(actions)
+        body.addWidget(self.status)
+        if not appearance_only:
+            self.log = QPlainTextEdit()
+            self.log.setReadOnly(True)
+            self.log.setMaximumBlockCount(400)
+            self.log.setMinimumHeight(125)
+            self.log.setPlaceholderText("Hier verschijnt het installatielogboek.")
+            body.addWidget(self.log)
+            self.reload_disks()
+        body.addStretch()
+        self.styles.currentIndexChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def install_fields(self, form):
+        self.disks = QComboBox()
+        self.desktops = QComboBox()
+        for key, desktop in DESKTOPS.items():
+            self.desktops.addItem(desktop.name, key)
+        self.desktops.setCurrentIndex(self.desktops.findData("xfce"))
+        self.desktop_description = QLabel()
+        self.desktop_description.setWordWrap(True)
+        self.desktops.currentIndexChanged.connect(self.update_desktop_description)
+        self.update_desktop_description()
+        self.username = QLineEdit()
+        self.hostname = QLineEdit("puppyarch")
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.repeat = QLineEdit()
+        self.repeat.setEchoMode(QLineEdit.EchoMode.Password)
+        note = QLabel("De gekozen schijf wordt volledig gewist. Houd internet verbonden tijdens de installatie.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        form.addRow("&Doelschijf", self.disks)
+        form.addRow("D&esktop", self.desktops)
+        form.addRow(self.desktop_description)
+        form.addRow("&Gebruikersnaam", self.username)
+        form.addRow("&Computernaam", self.hostname)
+        form.addRow("&Wachtwoord", self.password)
+        form.addRow("&Herhaal wachtwoord", self.repeat)
+
+    def update_desktop_description(self):
+        self.desktop_description.setText(DESKTOPS[self.desktops.currentData()].description)
+
+    def update_preview(self):
+        self.preview.style_key = self.styles.currentData()
+        self.preview.update()
+
+    def apply_style(self):
+        try:
+            style = self.styles.currentData()
+            self.settings.setValue("material", style)
+            self.settings.sync()
+            if self.settings.status() != QSettings.Status.NoError:
+                raise OSError("De materiaalkeuze kon niet worden opgeslagen.")
+            self.apply_xfce_panel(STYLES[style][2])
+            self.status.setText("Materiaalkeuze opgeslagen.")
+        except (OSError, subprocess.SubprocessError) as error:
+            self.status.setText(error_message(error))
+
+    def apply_xfce_panel(self, alpha):
+        import os
+        if "xfce" not in os.environ.get("XDG_CURRENT_DESKTOP", "").casefold():
+            return
+        command = ["xfconf-query", "-c", "xfce4-panel"]
+        keys = subprocess.check_output(command + ["-l"], text=True, timeout=4).splitlines()
+        panels = {path.rsplit("/", 1)[0] for path in keys if path.endswith("/position") and
+                  path.startswith("/panels/panel-")}
+        for panel in sorted(panels):
+            steps = [
+                [panel + "/background-rgba", "--create", "--force-array",
+                 "-t", "double", "-s", str(36 / 255), "-t", "double", "-s", str(22 / 255),
+                 "-t", "double", "-s", str(14 / 255), "-t", "double", "-s", str(alpha)],
+                [panel + "/background-style", "--create", "-t", "uint", "-s", "1"],
+            ]
+            for step in steps:
+                subprocess.run(command + ["-p", *step], check=True, capture_output=True,
+                               text=True, timeout=4)
+
+    def reload_disks(self):
+        old = self.disks.currentData()
+        self.disks.clear()
+        self.disks.addItem("Selecteer een schijf", None)
+        try:
+            disks = available_disks()
+            for disk in disks:
+                size = disk["size"] / 1024**3
+                model = (disk.get("model") or "Schijf").strip()
+                serial = (disk.get("serial") or "").strip()
+                details = f" / {serial}" if serial else ""
+                self.disks.addItem(f'{disk["name"]} | {model} | {size:.1f} GiB{details}', disk)
+                if old and (disk["name"], disk["diskseq"]) == (old["name"], old["diskseq"]):
+                    self.disks.setCurrentIndex(self.disks.count() - 1)
+            self.status.setText("Selecteer een beschikbare lege of te wissen schijf." if disks else
+                                "Geen geschikte schijf gevonden. Koppel eventuele doelpartities eerst af.")
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            self.status.setText(f"Schijven konden niet veilig worden vastgesteld. {error_message(error)}")
+        self.start.setEnabled(self.disks.count() > 1)
+
+    def start_install(self):
+        disk = self.disks.currentData()
+        password = self.password.text()
+        try:
+            if disk is None:
+                raise ValueError("Selecteer eerst een schijf.")
+            if password != self.repeat.text():
+                raise ValueError("De wachtwoorden komen niet overeen.")
+            request = {
+                "disk": disk["name"], "diskseq": disk["diskseq"], "username": self.username.text().strip(),
+                "hostname": self.hostname.text().strip(), "password": password,
+                "desktop": self.desktops.currentData(), "style": self.styles.currentData(),
+                "confirm": "WIS " + disk["name"],
+            }
+            validate_request(request)
+            from PyQt6.QtWidgets import QInputDialog
+            typed, accepted = QInputDialog.getText(self, "Schijf wissen",
+                f'{self.disks.currentText()}\nAlle partities worden gewist. Typ {request["confirm"]} om door te gaan.')
+            if not accepted:
+                return
+            request["confirm"] = typed
+            validate_request(request)
+        except (TypeError, ValueError) as error:
+            QMessageBox.warning(self, "Controleer je invoer", str(error))
+            return
+
+        self.log.clear()
+        self.password.clear()
+        self.repeat.clear()
+        self.set_busy(True)
+        self.status.setText("Installatie wordt voorbereid.")
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.process.readyReadStandardOutput.connect(self.read_log)
+        self.process.finished.connect(self.finished)
+        self.process.errorOccurred.connect(self.process_error)
+        payload = (json.dumps(request, ensure_ascii=False) + "\n").encode()
+        self.process.started.connect(lambda: self.send_request(payload))
+        self.process.start("/usr/bin/pkexec", ["--disable-internal-agent", str(LIB / "install-backend")])
+
+    def send_request(self, payload):
+        if self.process.write(payload) != len(payload):
+            self.status.setText("De installatieopdracht kon niet volledig worden verzonden.")
+        self.process.closeWriteChannel()
+
+    def read_log(self):
+        data = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
+        cursor = self.log.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(data)
+        self.log.setTextCursor(cursor)
+        self.log.ensureCursorVisible()
+
+    def set_busy(self, busy):
+        for widget in (self.refresh, self.disks, self.desktops, self.styles, self.username,
+                       self.hostname, self.password, self.repeat, self.start):
+            widget.setEnabled(not busy)
+
+    def process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.status.setText(f"De installer kon pkexec niet starten. {self.process.errorString()}")
+            self.set_busy(False)
+            self.process.deleteLater()
+            self.process = None
+
+    def finished(self, code, status):
+        self.read_log()
+        if code == 0 and status == QProcess.ExitStatus.NormalExit:
+            self.status.setText("Installatie voltooid. Start opnieuw op en verwijder het live-medium.")
+            self.refresh.setEnabled(True)
+        else:
+            self.status.setText("Installatie mislukt. Kopieer het logboek voordat je opnieuw opstart.")
+            self.set_busy(False)
+        self.process.deleteLater()
+        self.process = None
+
+    def closeEvent(self, event):
+        if self.process is not None:
+            event.ignore()
+            QMessageBox.information(self, "Installatie bezig", "Wacht tot de installatie is afgerond.")
+        else:
+            event.accept()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="PuppyArch Linux Cocoa")
+    parser.add_argument("--appearance", action="store_true")
+    args = parser.parse_args()
+    app = QApplication([sys.argv[0]])
+    app.setStyle("Fusion")
+    app.setStyleSheet(THEME)
+    try:
+        window = Installer(args.appearance)
+        window.show()
+        return app.exec()
+    except (OSError, TypeError, ValueError, RuntimeError) as error:
+        QMessageBox.critical(None, "PuppyArch", str(error))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
