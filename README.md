@@ -7,7 +7,7 @@ PuppyArch is een x86_64-distributie op basis van Arch Linux. Dit deel van de rep
 Gebruik een bijgewerkte Arch Linux-host op x86_64. Reserveer ongeveer 20 GiB voor het ISO-buildproces. De build vraagt rootrechten voor Archiso.
 
 ```bash
-sudo pacman -Syu archiso libisoburn squashfs-tools dosfstools mtools
+sudo pacman -Syu archiso libisoburn squashfs-tools dosfstools mtools diffutils
 sudo ./build.sh
 ./verify-build.sh out/puppyarch-1.0-x86_64.iso
 ```

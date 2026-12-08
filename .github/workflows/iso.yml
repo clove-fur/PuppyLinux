@@ -32,7 +32,7 @@ jobs:
             /usr/bin/bash -c '
               set -Eeuo pipefail
               trap '"'"'printf "Build failed at line %s\n" "$LINENO" >&2'"'"' ERR
-              pacman -Syu --noconfirm archiso libisoburn squashfs-tools dosfstools mtools shellcheck desktop-file-utils python-pyqt6
+              pacman -Syu --noconfirm archiso libisoburn squashfs-tools dosfstools mtools diffutils shellcheck desktop-file-utils python-pyqt6
               shellcheck build.sh verify-build.sh archiso/profiledef.sh
               desktop-file-validate archiso/airootfs/usr/share/applications/*.desktop
               QT_QPA_PLATFORM=offscreen python -B -m unittest discover -s tests -v

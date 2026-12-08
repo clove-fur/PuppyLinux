@@ -9,7 +9,7 @@ trap 'status=$?; log "Build mislukt op regel $LINENO (exit $status)."; exit "$st
 (( $# == 0 )) || fail "Gebruik: sudo ./build.sh"
 (( EUID == 0 )) || fail "Voer uit als root op een Arch Linux-buildhost."
 [[ $(uname -m) == x86_64 ]] || fail "Dit profiel vereist x86_64."
-for cmd in mkarchiso pacman xorriso unsquashfs flock; do
+for cmd in mkarchiso pacman xorriso unsquashfs flock cmp; do
     command -v "$cmd" >/dev/null || fail "Ontbrekend commando: $cmd"
 done
 
