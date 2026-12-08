@@ -24,6 +24,8 @@ Via GitHub Actions kan de build handmatig worden gestart met **Build PuppyArch I
 4. Typ de gevraagde bevestiging. Alle partities op die doelschijf worden gewist. De installer controleert vóór het wissen of de mirror de gevraagde pakketten kan leveren en verifieert de identiteit van de schijf opnieuw.
 5. Herstart na de succesmelding. Verwijder het live-medium. Bij UEFI kan de schijf als generiek UEFI-apparaat in het opstartmenu verschijnen omdat GRUB de standaard EFI-fallback op de doel-ESP gebruikt.
 
+Laat het live-medium aangesloten tijdens de installatie. De bootloader schakelt Archiso's automatische kopie naar RAM uit, zodat de installer het fysieke live-medium kan herkennen en uitsluiten.
+
 De installatie is online en gebruikt de volledige schijf. De installer maakt een GPT met een BIOS-bootpartitie, een EFI-systeempartitie en een ext4-rootpartitie. BIOS installeert GRUB alleen op de geselecteerde schijf. UEFI schrijft naar de eigen EFI-partitie en gebruikt geen firmware-NVRAM. Externe of interne standaardschijven werken via een directe live-bootroute. Voor een opstartmethode die het live-medium via een virtueel blokapparaat aanbiedt, blokkeert de installer de schijfselectie. Handmatige partitie-indeling, dual boot op dezelfde schijf, disk-encryptie en Secure Boot vallen buiten deze installer.
 
 ## Desktops en materiaal
